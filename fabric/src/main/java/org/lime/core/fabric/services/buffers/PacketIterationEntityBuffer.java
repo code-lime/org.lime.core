@@ -76,7 +76,8 @@ public class PacketIterationEntityBuffer<T extends Entity>
 
     @Override
     public void beginBuffer() {
-        packetState.begin(super::beginBuffer);
+        packetState.checkLifecycle();
+        super.beginBuffer();
     }
 
     @Override

@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_17",
   "mixins": [
     "ChunkMapTrackingRangeMixin",
+    "EntityPassengerConnectionMixin",
     "PacketEntityInteractionMixin",
     "PacketEntityServerEntityMixin",
     "ServerboundInteractPacketAccessor",

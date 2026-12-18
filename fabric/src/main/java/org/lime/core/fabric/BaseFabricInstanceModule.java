@@ -39,7 +39,9 @@ import org.lime.core.fabric.services.BungeeApi;
 import org.lime.core.fabric.services.ConnectionStorageService;
 import org.lime.core.fabric.services.SkinsCache;
 import org.lime.core.fabric.services.buffers.EntityBufferStorage;
+import org.lime.core.fabric.services.buffers.PacketBundle;
 import org.lime.core.fabric.services.buffers.PacketEntityBufferStorage;
+import org.lime.core.fabric.services.buffers.PassengerBufferStorage;
 import org.lime.core.fabric.utils.RegistryUtils;
 import org.lime.core.fabric.utils.adapters.FabricGsonTypeAdapters;
 
@@ -123,7 +125,9 @@ public class BaseFabricInstanceModule
 
         if (!instance.isCore()) {
             bindFromCore(EntityBufferStorage.class);
+            bindFromCore(PacketBundle.class);
             bindFromCore(PacketEntityBufferStorage.class);
+            bindFromCore(PassengerBufferStorage.class);
             bindFromCore(SkinsCache.class);
             bindFromCore(ConnectionStorageService.class);
             bindFromCore(BungeeApi.class);

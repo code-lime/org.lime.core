@@ -5,10 +5,13 @@ import net.minecraft.paper.java.CacheLibraryLoader;
 import net.minecraft.paper.java.OptionSetUtils;
 import net.minecraft.paper.java.RawPluginMeta;
 import net.minecraft.paper.java.RepositoryLibraryLoader;
+import net.minecraft.network.Connection;
+import net.minecraft.network.protocol.Packet;
 import net.minecraft.server.Main;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.events.EntityTrackingRangeEvent;
+import net.minecraft.world.entity.events.PassengerPacketEvent;
 import net.minecraft.world.entity.events.ShouldEntityBeSavedEvent;
 import org.bukkit.plugin.PluginDescriptionFile;
 import org.bukkit.plugin.java.LibraryLoader;
@@ -219,6 +222,22 @@ public class MutatePatcher extends BasePluginPatcher {
                                 super.visitInsn(opcode);
                             }
                         }));
+
+        archive.patchMethod(MethodFilter.of(Connection.class, "sendPacket", false),
+                MethodPatcher.mutate(v -> new ProgressMethodVisitor(v, v) {
+                    @Override protected List<String> createProgressList() {
+                        return List.of("Event.PassengerPacketEvent");
+                    }
+
+                    @Override public void visitCode() {
+                        super.visitCode();
+                        super.visitVarInsn(Opcodes.ALOAD, 0);
+                        super.visitVarInsn(Opcodes.ALOAD, 1);
+                        Native.writeMethod(Execute.<Connection, Packet<?>, Packet<?>>func(PassengerPacketEvent::execute), super::visitMethodInsn);
+                        super.visitVarInsn(Opcodes.ASTORE, 1);
+                        setProgress("Event.PassengerPacketEvent");
+                    }
+                }));
 
         var libraryLoaderPatcher = archive
                 .of(LibraryLoader.class)

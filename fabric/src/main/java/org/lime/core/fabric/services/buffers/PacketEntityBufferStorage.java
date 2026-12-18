@@ -3,10 +3,9 @@ package org.lime.core.fabric.services.buffers;
 import com.google.inject.Inject;
 import com.google.inject.TypeLiteral;
 import com.mojang.datafixers.util.Pair;
-import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.kyori.adventure.key.Key;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.network.protocol.BundlerInfo;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.*;
 import net.minecraft.network.syncher.SynchedEntityData;
@@ -41,7 +40,7 @@ import org.lime.core.fabric.services.NativeComponent;
 import org.lime.core.fabric.utils.WorldLocation;
 import org.lime.core.fabric.utils.adapters.ResourceLocationIdentifierProxy;
 
-import java.util.ArrayList;
+import java.util.Collection;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -60,14 +59,11 @@ public class PacketEntityBufferStorage
 
     private record PendingEntityContext(@NotNull PacketEntityBufferState.EntitySource<ServerPlayer, SynchedEntityData.DataValue<?>, PacketEntityDataEditor, Packet<?>> source, @NotNull PacketEntityBatch<ServerPlayer, Packet<?>> batch) {}
 
-    @SuppressWarnings({"rawtypes", "unchecked"})
-    private static void sendBundle(@NotNull ServerPlayer player, @NotNull List<Packet<?>> packets) {
-        player.connection.send(new ClientboundBundlePacket((Iterable)packets));
-    }
-
     @Inject MinecraftServer server;
     @Inject NativeComponent nativeComponent;
     @Inject ServerLevel overworld;
+    @Inject PacketBundle packetBundle;
+    @Inject PassengerBufferStorage passengers;
 
     private final Map<Class<? extends Entity>, EntityType<?>> entityTypes = new ConcurrentHashMap<>();
     private final BufferBackend bufferBackend = new BufferBackend();
@@ -75,19 +71,40 @@ public class PacketEntityBufferStorage
             Entity,
             PendingEntityContext,
             PacketEntityTrackingCache<ServerLevel, ChunkPos, ServerPlayer>,
-            PacketTracker> entityStorage = new PacketEntityStorage<>(
-                    bufferBackend::checkAccess,
-                    Entity::getId,
-                    this::createTracker,
-                    Entity::discard,
-                    PacketEntityBufferStorage::createTrackingCache);
-    private Disposable interactionRegistration = Disposable.empty();
+            PacketTracker> entityStorage = new PacketEntityStorage<>() {
+        @Override
+        protected void checkAccess() {
+            bufferBackend.checkAccess();
+        }
+
+        @Override
+        protected int entityId(@NotNull Entity entity) {
+            return entity.getId();
+        }
+
+        @Override
+        protected @NotNull PacketTracker createTracker(@NotNull Entity entity, @NotNull PendingEntityContext context) {
+            int trackingDistance = getTrackingRange(entity)
+                    .orElseGet(() -> entity.getType().clientTrackingRange() * 16);
+            return new PacketTracker(entity, (ServerLevel)entity.level(), Math.max(0, trackingDistance), context);
+        }
+
+        @Override
+        protected void discardEntity(@NotNull Entity entity) {
+            entity.discard();
+        }
+
+        @Override
+        protected @NotNull PacketEntityTrackingCache<ServerLevel, ChunkPos, ServerPlayer> createCache() {
+            return new PacketEntityTrackingCache<>();
+        }
+    };
 
     @Override
     public @NotNull Disposable register() {
         initializeEntityTypes();
-        interactionRegistration = PacketEntityInteractionHook.register(this::interact);
-        return interactionRegistration;
+        PacketEntityInteractionHook.EVENT.register(this::interact);
+        return Disposable.empty();
     }
 
     private synchronized void initializeEntityTypes() {
@@ -102,16 +119,18 @@ public class PacketEntityBufferStorage
 
     @Override
     public void unregister() {
-        Disposable registration = interactionRegistration;
-        interactionRegistration = Disposable.empty();
-        var storage = entityStorage;
-        try (storage) {
-            try {
-                registration.close();
-            } finally {
-                super.unregister();
-            }
+        try (entityStorage) {
+            super.unregister();
         }
+    }
+
+    public boolean isPacketEntity(@NotNull Entity entity) {
+        return entityStorage.tracker(entity) != null;
+    }
+
+    public @Nullable Collection<ServerPlayer> packetViewers(@NotNull Entity entity) {
+        var tracker = entityStorage.tracker(entity);
+        return tracker == null ? null : tracker.tracker.viewers();
     }
 
     @Override
@@ -170,7 +189,7 @@ public class PacketEntityBufferStorage
         return entity(setup, indexClass, Interaction.class);
     }
 
-    <Index, Type extends Entity> @NotNull PacketEntityBufferState<
+    public <Index, Type extends Entity> @NotNull PacketEntityBufferState<
             Index,
             Type,
             ServerPlayer,
@@ -200,7 +219,7 @@ public class PacketEntityBufferStorage
 
         @Override
         public @NotNull PacketEntityBatch<ServerPlayer, Packet<?>> createBatch() {
-            return new PacketEntityBatch<>(BundlerInfo.BUNDLE_SIZE_LIMIT, PacketEntityBufferStorage::sendBundle, packet -> packet instanceof ClientboundBundlePacket bundle ? bundle.subPackets() : null);
+            return packetBundle;
         }
 
         @Override
@@ -335,16 +354,6 @@ public class PacketEntityBufferStorage
         //#default
         //OF//        entity.snapTo(position.x, position.y, position.z, location.yaw(), location.pitch());
         //#endswitch
-    }
-
-    private static @NotNull PacketEntityTrackingCache<ServerLevel, ChunkPos, ServerPlayer> createTrackingCache() {
-        return new PacketEntityTrackingCache<>(Object2ObjectOpenHashMap::new);
-    }
-
-    private @NotNull PacketTracker createTracker(@NotNull Entity entity, @NotNull PendingEntityContext context) {
-        int trackingDistance = getTrackingRange(entity)
-                .orElseGet(() -> entity.getType().clientTrackingRange() * 16);
-        return new PacketTracker(entity, (ServerLevel)entity.level(), Math.max(0, trackingDistance), context);
     }
 
     private final class PacketTracker
@@ -489,15 +498,21 @@ public class PacketEntityBufferStorage
         }
 
         private void broadcast(@NotNull Packet<?> packet) {
-            tracker.broadcast(packet);
+            broadcast(packet, player -> true);
         }
 
         private void broadcast(@NotNull Packet<?> packet, @NotNull List<UUID> ignoredPlayers) {
-            tracker.broadcast(packet, player -> !ignoredPlayers.contains(player.getUUID()));
+            broadcast(packet, player -> !ignoredPlayers.contains(player.getUUID()));
         }
 
         private void broadcast(@NotNull Packet<?> packet, @NotNull Predicate<ServerPlayer> filter) {
-            tracker.broadcast(packet, filter);
+            if (!(packet instanceof ClientboundSetPassengersPacket mount) || !managedMount(mount))
+                tracker.broadcast(packet, filter);
+        }
+
+        private boolean managedMount(ClientboundSetPassengersPacket packet) {
+            Entity vehicle = packet.getVehicle() == entity.getId() ? entity : entity.getVehicle();
+            return vehicle != null && vehicle.getId() == packet.getVehicle() && passengers.managesMount(vehicle);
         }
 
         private void changeLevel(@NotNull ServerLevel newLevel, @NotNull WorldLocation location) {
@@ -521,9 +536,10 @@ public class PacketEntityBufferStorage
 
         @Override
         public void addPairing(@NotNull ServerPlayer player) {
-            ArrayList<Packet<?>> packets = new ArrayList<>();
+            List<Packet<?>> packets = new ObjectArrayList<>();
             serverEntity.sendPairingData(player, packets::add);
             packets = packetBatch.flatten(packets);
+            packets.removeIf(packet -> packet instanceof ClientboundSetPassengersPacket mount && managedMount(mount));
             metadataState.pairing(player, packets);
             packetBatch.sendLeaves(player, packets);
         }
@@ -532,6 +548,7 @@ public class PacketEntityBufferStorage
         public void removePairing(@NotNull ServerPlayer player) {
             packetBatch.send(player, new ClientboundRemoveEntitiesPacket(entity.getId()));
             metadataState.forget(player);
+            passengers.unpaired(entity, player);
         }
 
         @Override
@@ -543,7 +560,7 @@ public class PacketEntityBufferStorage
         public void collectStatePackets() {
             if (equipmentSnapshot != null) {
                 LivingEntity livingEntity = (LivingEntity)entity;
-                ArrayList<Pair<EquipmentSlot, ItemStack>> changes = null;
+                List<Pair<EquipmentSlot, ItemStack>> changes = null;
                 for (EquipmentSlot slot : EQUIPMENT_SLOTS) {
                     ItemStack current = livingEntity.getItemBySlot(slot);
                     if (ItemStack.matches(equipmentSnapshot.get(slot), current))
@@ -551,7 +568,7 @@ public class PacketEntityBufferStorage
                     ItemStack copy = current.copy();
                     equipmentSnapshot.put(slot, copy);
                     if (changes == null)
-                        changes = new ArrayList<>();
+                        changes = new ObjectArrayList<>();
                     changes.add(Pair.of(slot, copy));
                 }
                 if (changes != null)

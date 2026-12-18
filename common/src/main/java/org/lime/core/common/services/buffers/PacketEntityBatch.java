@@ -1,84 +1,122 @@
 package org.lime.core.common.services.buffers;
 
+import it.unimi.dsi.fastutil.objects.ObjectArrayFIFOQueue;
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectLinkedOpenHashMap;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.lime.core.common.utils.Disposable;
+import org.lime.core.common.utils.execute.Action0;
 
-import java.util.ArrayList;
-import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
-import java.util.function.Function;
 
-/** Collects one packet entity buffer's outbound packets by viewer. */
-public class PacketEntityBatch<Viewer, Packet> {
-    private enum Phase {
-        IDLE,
-        BUFFERING,
-        COLLECTING
-    }
+/** Shared, nestable outbound packet buffer for the core. */
+public abstract class PacketEntityBatch<Viewer, Packet> {
+    private record Confirmation(int index, Action0 action) {}
 
-    private final int packetLimit;
-    private final BiConsumer<Viewer, List<Packet>> bundleSender;
-    private final Function<Packet, @Nullable Iterable<? extends Packet>> subPackets;
-    private final Map<Viewer, ArrayList<Packet>> packets = new IdentityHashMap<>();
-    private Phase phase = Phase.IDLE;
+    private static final class Queue<Packet> extends ObjectArrayList<Packet> {
+        private @Nullable ObjectArrayFIFOQueue<Confirmation> confirmations;
 
-    public PacketEntityBatch(int packetLimit, @NotNull BiConsumer<Viewer, List<Packet>> bundleSender, @NotNull Function<Packet, @Nullable Iterable<? extends Packet>> subPackets) {
-        if (packetLimit <= 0)
-            throw new IllegalArgumentException("Packet limit must be positive");
-        this.packetLimit = packetLimit;
-        this.bundleSender = bundleSender;
-        this.subPackets = subPackets;
-    }
+        private void add(Packet packet, @Nullable Action0 afterSuccess) {
+            if (afterSuccess != null) {
+                if (confirmations == null)
+                    confirmations = new ObjectArrayFIFOQueue<>();
+                confirmations.enqueue(new Confirmation(size(), afterSuccess));
+            }
+            add(packet);
+        }
 
-    public void begin(@NotNull Runnable callback) {
-        if (phase != Phase.IDLE)
-            throw new IllegalStateException("Packet entity buffer already active");
-        phase = Phase.BUFFERING;
-        boolean completed = false;
-        try {
-            callback.run();
-            completed = true;
-        } finally {
-            if (!completed)
-                reset();
+        private void confirm(int to) {
+            if (confirmations != null)
+                while (!confirmations.isEmpty() && confirmations.first().index() < to)
+                    confirmations.dequeue().action().invoke();
         }
     }
 
-    public void end(@NotNull Runnable callback) {
-        if (phase != Phase.BUFFERING)
-            throw new IllegalStateException("Packet entity buffer is not buffering");
-        collect(callback);
+    private final Reference2ObjectLinkedOpenHashMap<Viewer, Queue<Packet>> packets = new Reference2ObjectLinkedOpenHashMap<>();
+    private final Reference2ObjectLinkedOpenHashMap<Object, Action0> beforeFlushActions = new Reference2ObjectLinkedOpenHashMap<>();
+    private int depth;
+    private boolean flushing;
+
+    protected abstract int packetLimit();
+    protected abstract void sendBundle(@NotNull Viewer viewer, @NotNull List<Packet> packets);
+    protected abstract @Nullable Iterable<? extends Packet> subPackets(@NotNull Packet packet);
+    protected abstract void sendDirect(@NotNull Viewer viewer, @NotNull Packet packet);
+    protected abstract void checkAccess();
+
+    public void beginBuffer() {
+        checkAccess();
+        depth++;
     }
 
-    public void close(@NotNull Runnable callback) {
-        if (phase == Phase.COLLECTING)
-            throw new IllegalStateException("Packet entity batch already collecting");
-        collect(callback);
+    public void endBuffer() {
+        checkAccess();
+        if (depth == 0 || (flushing && depth == 1))
+            throw new IllegalStateException("Packet buffer is not buffering");
+        if (depth > 1) {
+            depth--;
+            return;
+        }
+        flushing = true;
+        try {
+            for (Action0 action : beforeFlushActions.values())
+                action.invoke();
+            finish();
+        } finally {
+            packets.clear();
+            beforeFlushActions.clear();
+            depth = 0;
+            flushing = false;
+        }
+    }
+
+    /** Runs once per owner, after collection and before the outermost buffer sends its packets. */
+    public void beforeFlush(@NotNull Object owner, @NotNull Action0 action) {
+        checkAccess();
+        if (depth == 0 || flushing)
+            throw new IllegalStateException("Packet buffer is not collecting before-flush actions");
+        beforeFlushActions.put(owner, action);
+    }
+
+    public @NotNull Disposable use() {
+        beginBuffer();
+        return this::endBuffer;
+    }
+
+    public boolean isActive() {
+        checkAccess();
+        return depth > 0;
     }
 
     public void send(@NotNull Viewer viewer, @NotNull Packet packet) {
-        addFlattened(queue(viewer), packet);
+        send(viewer, packet, null);
+    }
+
+    public void send(@NotNull Viewer viewer, @NotNull Packet packet, @Nullable Action0 afterSuccess) {
+        checkAccess();
+        if (depth == 0) {
+            sendLeaf(viewer, packet, afterSuccess);
+        } else {
+            forEachLeaf(packet, leaf -> sendLeaf(viewer, leaf, afterSuccess));
+        }
     }
 
     public void sendLeaves(@NotNull Viewer viewer, @NotNull Iterable<? extends Packet> values) {
-        ArrayList<Packet> queue = queue(viewer);
+        checkAccess();
         for (Packet packet : values)
-            queue.add(packet);
+            sendLeaf(viewer, packet, null);
     }
 
-    public @NotNull ArrayList<Packet> flatten(@NotNull Iterable<? extends Packet> values) {
-        ArrayList<Packet> flattened = new ArrayList<>();
+    public @NotNull List<Packet> flatten(@NotNull Iterable<? extends Packet> values) {
+        List<Packet> flattened = new ObjectArrayList<>();
         for (Packet packet : values)
-            addFlattened(flattened, packet);
+            forEachLeaf(packet, flattened::add);
         return flattened;
     }
 
     public void forEachLeaf(@NotNull Packet packet, @NotNull Consumer<? super Packet> action) {
-        Iterable<? extends Packet> values = subPackets.apply(packet);
+        Iterable<? extends Packet> values = subPackets(packet);
         if (values == null) {
             action.accept(packet);
             return;
@@ -87,52 +125,37 @@ public class PacketEntityBatch<Viewer, Packet> {
             forEachLeaf(value, action);
     }
 
-    private @NotNull ArrayList<Packet> queue(@NotNull Viewer viewer) {
-        if (phase == Phase.IDLE)
-            throw new IllegalStateException("Packet entity batch is not active");
-        return packets.computeIfAbsent(viewer, ignored -> new ArrayList<>());
-    }
-
-    private void addFlattened(@NotNull List<Packet> result, @NotNull Packet packet) {
-        Iterable<? extends Packet> values = subPackets.apply(packet);
-        if (values == null) {
-            result.add(packet);
-            return;
-        }
-        for (Packet value : values)
-            addFlattened(result, value);
-    }
-
-    private void collect(@NotNull Runnable callback) {
-        phase = Phase.COLLECTING;
-        try {
-            callback.run();
-            finish();
-        } finally {
-            reset();
+    private void sendLeaf(@NotNull Viewer viewer, @NotNull Packet packet, @Nullable Action0 afterSuccess) {
+        if (depth > 0) {
+            packets.computeIfAbsent(viewer, ignored -> new Queue<>()).add(packet, afterSuccess);
+        } else {
+            sendDirect(viewer, packet);
+            if (afterSuccess != null)
+                afterSuccess.invoke();
         }
     }
 
     private void finish() {
         while (!packets.isEmpty()) {
-            Iterator<Map.Entry<Viewer, ArrayList<Packet>>> iterator = packets.entrySet().iterator();
-            Map.Entry<Viewer, ArrayList<Packet>> entry = iterator.next();
-            Viewer viewer = entry.getKey();
-            ArrayList<Packet> values = entry.getValue();
-            iterator.remove();
-            sendBundles(viewer, values);
+            Viewer viewer = packets.firstKey();
+            Queue<Packet> values = packets.removeFirst();
+            try {
+                sendBundles(viewer, values);
+            } finally {
+                values.confirmations = null;
+            }
         }
     }
 
-    private void sendBundles(@NotNull Viewer viewer, @NotNull List<Packet> values) {
-        for (int from = 0; from < values.size(); from += packetLimit) {
-            int to = Math.min(from + packetLimit, values.size());
-            bundleSender.accept(viewer, from == 0 && to == values.size() ? values : values.subList(from, to));
+    private void sendBundles(@NotNull Viewer viewer, @NotNull Queue<Packet> values) {
+        int packetLimit = packetLimit();
+        if (packetLimit <= 0)
+            throw new IllegalArgumentException("Packet limit must be positive");
+        for (int from = 0; from < values.size();) {
+            int to = from + Math.min(packetLimit, values.size() - from);
+            sendBundle(viewer, from == 0 && to == values.size() ? values : values.subList(from, to));
+            values.confirm(to);
+            from = to;
         }
-    }
-
-    private void reset() {
-        packets.clear();
-        phase = Phase.IDLE;
     }
 }

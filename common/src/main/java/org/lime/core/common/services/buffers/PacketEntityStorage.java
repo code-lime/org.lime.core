@@ -1,66 +1,49 @@
 package org.lime.core.common.services.buffers;
 
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.lime.core.common.utils.Disposable;
-
-import java.util.HashMap;
-import java.util.Map;
-import java.util.function.BiFunction;
-import java.util.function.Consumer;
-import java.util.function.Supplier;
-import java.util.function.ToIntFunction;
+import org.lime.core.common.utils.execute.Action0;
 
 /** Server-thread-confined registry and lifecycle for packet entities. */
-public final class PacketEntityStorage<Entity, Attachment, Cache,
+public abstract class PacketEntityStorage<Entity, Attachment, Cache,
         EntityTracker extends PacketEntityStorage.Tracker<Cache>> implements Disposable {
     private record Entry<Entity, Value>(@NotNull Entity entity, @NotNull Value value) {}
 
-    private final Runnable accessCheck;
-    private final ToIntFunction<? super Entity> entityId;
-    private final BiFunction<? super Entity, ? super Attachment, ? extends EntityTracker>
-            trackerFactory;
-    private final Consumer<? super Entity> discardEntity;
-    private final Supplier<? extends Cache> cacheFactory;
-    private final Map<Integer, Entry<Entity, Attachment>> pending = new HashMap<>();
-    private final Map<Integer, Entry<Entity, EntityTracker>> trackers = new HashMap<>();
+    private final Int2ObjectOpenHashMap<Entry<Entity, Attachment>> pending = new Int2ObjectOpenHashMap<>();
+    private final Int2ObjectOpenHashMap<Entry<Entity, EntityTracker>> trackers = new Int2ObjectOpenHashMap<>();
     private boolean closed;
 
-    public PacketEntityStorage(
-            @NotNull Runnable accessCheck,
-            @NotNull ToIntFunction<? super Entity> entityId,
-            @NotNull BiFunction<
-                    ? super Entity,
-                    ? super Attachment,
-                    ? extends EntityTracker> trackerFactory,
-            @NotNull Consumer<? super Entity> discardEntity,
-            @NotNull Supplier<? extends Cache> cacheFactory) {
-        this.accessCheck = accessCheck;
-        this.entityId = entityId;
-        this.trackerFactory = trackerFactory;
-        this.discardEntity = discardEntity;
-        this.cacheFactory = cacheFactory;
-    }
+    protected abstract void checkAccess();
+
+    protected abstract int entityId(@NotNull Entity entity);
+
+    protected abstract @NotNull EntityTracker createTracker(@NotNull Entity entity, @NotNull Attachment attachment);
+
+    protected abstract void discardEntity(@NotNull Entity entity);
+
+    protected abstract @NotNull Cache createCache();
 
     public void attach(@NotNull Entity entity, @NotNull Attachment attachment) {
         checkOpen();
-        int id = entityId.applyAsInt(entity);
+        int id = entityId(entity);
         if (pending.putIfAbsent(id, new Entry<>(entity, attachment)) != null)
             throw duplicate("attachment", id);
     }
 
     /** Registers the tracker created by an entity spawn and cleans up atomically on failure. */
-    public <Type extends Entity> @NotNull Type registerSpawn(@NotNull Type entity, @NotNull Runnable initializer) {
+    public <Type extends Entity> @NotNull Type registerSpawn(@NotNull Type entity, @NotNull Action0 initializer) {
         checkOpen();
-        int id = entityId.applyAsInt(entity);
+        int id = entityId(entity);
         @Nullable EntityTracker tracker = null;
         boolean registered = false;
         try {
-            initializer.run();
+            initializer.invoke();
             Attachment attachment = takeAttachment(id, entity);
             if (attachment == null)
                 throw new IllegalStateException("Packet entity context not attached");
-            tracker = trackerFactory.apply(entity, attachment);
+            tracker = createTracker(entity, attachment);
             if (trackers.putIfAbsent(id, new Entry<>(entity, tracker)) != null)
                 throw duplicate("tracker", id);
             registered = true;
@@ -72,23 +55,23 @@ public final class PacketEntityStorage<Entity, Attachment, Cache,
                     if (tracker != null)
                         tracker.close();
                 } finally {
-                    discardEntity.accept(entity);
+                    discardEntity(entity);
                 }
             }
         }
     }
 
     public @Nullable EntityTracker tracker(int id) {
-        accessCheck.run();
+        checkAccess();
         Entry<Entity, EntityTracker> entry = closed ? null : trackers.get(id);
         return entry == null ? null : entry.value();
     }
 
     public @Nullable EntityTracker tracker(@NotNull Entity entity) {
-        accessCheck.run();
+        checkAccess();
         if (closed)
             return null;
-        Entry<Entity, EntityTracker> entry = trackers.get(entityId.applyAsInt(entity));
+        Entry<Entity, EntityTracker> entry = trackers.get(entityId(entity));
         return entry != null && entry.entity() == entity ? entry.value() : null;
     }
 
@@ -98,9 +81,9 @@ public final class PacketEntityStorage<Entity, Attachment, Cache,
         if (closed)
             return;
 
-        Cache cache = cacheFactory.get();
+        Cache cache = createCache();
         for (Entity entity : entities) {
-            Entry<Entity, EntityTracker> entry = trackers.get(entityId.applyAsInt(entity));
+            Entry<Entity, EntityTracker> entry = trackers.get(entityId(entity));
             if (entry != null && entry.entity() == entity)
                 entry.value().synchronize(cache);
         }
@@ -110,7 +93,7 @@ public final class PacketEntityStorage<Entity, Attachment, Cache,
         checkAccess();
         if (closed)
             return;
-        int id = entityId.applyAsInt(entity);
+        int id = entityId(entity);
         cancelAttachment(id, entity);
         Entry<Entity, EntityTracker> entry = trackers.get(id);
         if (entry == null || entry.entity() != entity || !trackers.remove(id, entry))
@@ -123,7 +106,7 @@ public final class PacketEntityStorage<Entity, Attachment, Cache,
         checkAccess();
         if (closed)
             return;
-        int id = entityId.applyAsInt(entity);
+        int id = entityId(entity);
         Entry<Entity, EntityTracker> entry = trackers.get(id);
         if (entry != null && entry.entity() == entity && entry.value() == tracker)
             trackers.remove(id, entry);
@@ -156,10 +139,6 @@ public final class PacketEntityStorage<Entity, Attachment, Cache,
         Entry<Entity, Attachment> entry = pending.get(id);
         if (entry != null && entry.entity() == entity)
             pending.remove(id, entry);
-    }
-
-    private void checkAccess() {
-        accessCheck.run();
     }
 
     private void checkOpen() {

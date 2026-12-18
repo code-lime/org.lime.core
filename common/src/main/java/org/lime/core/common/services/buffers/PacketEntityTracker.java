@@ -1,12 +1,13 @@
 package org.lime.core.common.services.buffers;
 
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import it.unimi.dsi.fastutil.objects.ReferenceLinkedOpenHashSet;
 import org.jetbrains.annotations.NotNull;
 import org.lime.core.common.utils.Disposable;
 
-import java.util.ArrayList;
 import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
 
@@ -17,9 +18,10 @@ public final class PacketEntityTracker<Player, Packet> implements Disposable {
     private final Driver<Player, Packet> driver;
     private final PacketEntityBatch<Player, Packet> batch;
     private final PacketEntityBufferState.EntitySource<Player, ?, ?, Packet> source;
-    private final Set<Player> viewers = identitySet();
-    private final Set<Player> desired = identitySet();
-    private final ArrayList<Transition<Player>> transitions = new ArrayList<>();
+    private final Set<Player> viewers = new ReferenceLinkedOpenHashSet<>();
+    private final Set<Player> audience = Collections.unmodifiableSet(viewers);
+    private final Set<Player> desired = new ReferenceLinkedOpenHashSet<>();
+    private final List<Transition<Player>> transitions = new ObjectArrayList<>();
     private boolean closed;
 
     public PacketEntityTracker(@NotNull Driver<Player, Packet> driver, @NotNull PacketEntityBatch<Player, Packet> batch, @NotNull PacketEntityBufferState.EntitySource<Player, ?, ?, Packet> source) {
@@ -70,6 +72,10 @@ public final class PacketEntityTracker<Player, Packet> implements Disposable {
         broadcast(packet, player -> true);
     }
 
+    public @NotNull Set<Player> viewers() {
+        return audience;
+    }
+
     public void broadcast(@NotNull Packet packet, @NotNull Predicate<? super Player> filter) {
         for (Player player : viewers) {
             if (!filter.test(player))
@@ -110,10 +116,6 @@ public final class PacketEntityTracker<Player, Packet> implements Disposable {
     private void dispatchTracking() {
         for (Transition<Player> transition : transitions)
             source.tracking(transition.player(), transition.added());
-    }
-
-    private static <Value> @NotNull Set<Value> identitySet() {
-        return Collections.newSetFromMap(new IdentityHashMap<>());
     }
 
     public interface Driver<Player, Packet> {

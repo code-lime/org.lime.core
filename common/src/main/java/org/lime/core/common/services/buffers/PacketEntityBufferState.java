@@ -1,14 +1,15 @@
 package org.lime.core.common.services.buffers;
 
+import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.lime.core.common.utils.Disposable;
+import org.lime.core.common.utils.execute.Action0;
 import org.lime.core.common.utils.execute.Action1;
 import org.lime.core.common.utils.execute.Action3;
 import org.lime.core.common.utils.execute.Action4;
 import org.lime.core.common.utils.execute.Action5;
 
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.BiPredicate;
@@ -23,11 +24,12 @@ public final class PacketEntityBufferState<Key, Entity, Viewer, Property, Update
     private final Map<Key, PacketEntityVisibility> visibility;
     private final BiPredicate<Property, Update> updateMatcher;
     private final PacketEntityBatch<Viewer, Packet> batch;
-    private final Map<Object, ViewListener<Key, Entity, Viewer, Property, Editor>> viewActions = new LinkedHashMap<>();
-    private final Map<Object, Action4<Key, Entity, Viewer, PacketEntityInteraction>> interactionActions = new LinkedHashMap<>();
-    private final Map<Object, Action5<Key, Entity, Viewer, Boolean, Action1<Packet>>> trackingActions = new LinkedHashMap<>();
+    private final Map<Object, ViewListener<Key, Entity, Viewer, Property, Editor>> viewActions = new Object2ObjectLinkedOpenHashMap<>();
+    private final Map<Object, Action4<Key, Entity, Viewer, PacketEntityInteraction>> interactionActions = new Object2ObjectLinkedOpenHashMap<>();
+    private final Map<Object, Action5<Key, Entity, Viewer, Boolean, Action1<Packet>>> trackingActions = new Object2ObjectLinkedOpenHashMap<>();
     private PacketEntityVisibility defaultVisibility = PacketEntityVisibility.all();
     private boolean closed;
+    private boolean collecting;
 
     public PacketEntityBufferState(@NotNull Backend<? super Entity, Viewer, Update, Editor, Packet> runtime, @NotNull Map<Key, Entity> entities, @NotNull Map<Key, PacketEntityVisibility> visibility, @NotNull BiPredicate<Property, Update> updateMatcher) {
         this.runtime = runtime;
@@ -94,32 +96,41 @@ public final class PacketEntityBufferState<Key, Entity, Viewer, Property, Update
         return listenTracking((key, entity, viewer, added, packets) -> listener.invoke(entity, viewer, added, packets));
     }
 
-    public void begin(@NotNull Runnable begin) {
+    public void checkLifecycle() {
         checkOpen();
-        batch.begin(begin);
+        if (collecting)
+            throw new IllegalStateException("Packet entity buffer already collecting");
     }
 
-    public void end(@NotNull Runnable removeUnused) {
-        checkOpen();
-        batch.end(() -> {
-            removeUnused.run();
+    public void end(@NotNull Action0 removeUnused) {
+        checkLifecycle();
+        collecting = true;
+        try (var ignored = batch.use()) {
+            removeUnused.invoke();
             visibility.keySet().removeIf(key -> !entities.containsKey(key));
             runtime.synchronize(entities.values());
-        });
+        } finally {
+            collecting = false;
+        }
     }
 
-    public void close(@NotNull Runnable closeEntities) {
+    public void close(@NotNull Action0 closeEntities) {
         runtime.checkAccess();
         if (closed)
             return;
-        batch.close(() -> {
-            closeEntities.run();
+        if (collecting)
+            throw new IllegalStateException("Packet entity buffer already collecting");
+        collecting = true;
+        try (var ignored = batch.use()) {
+            closeEntities.invoke();
             closed = true;
             visibility.clear();
             viewActions.clear();
             interactionActions.clear();
             trackingActions.clear();
-        });
+        } finally {
+            collecting = false;
+        }
     }
 
     private void checkOpen() {

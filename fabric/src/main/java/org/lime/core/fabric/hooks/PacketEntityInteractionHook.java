@@ -1,31 +1,23 @@
 package org.lime.core.fabric.hooks;
 
+import net.fabricmc.fabric.api.event.Event;
+import net.fabricmc.fabric.api.event.EventFactory;
 import net.minecraft.network.protocol.game.ServerboundInteractPacket;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 import org.lime.core.common.services.buffers.PacketEntityInteraction;
-import org.lime.core.common.utils.Disposable;
 
-import java.util.concurrent.atomic.AtomicReference;
-
-public final class PacketEntityInteractionHook {
-    private static final AtomicReference<@Nullable Listener> LISTENER = new AtomicReference<>();
-
-    private PacketEntityInteractionHook() {}
-
-    public static @NotNull Disposable register(@NotNull Listener listener) {
-        if (!LISTENER.compareAndSet(null, listener))
-            throw new IllegalStateException("Packet entity interaction listener already registered");
-        return () -> LISTENER.compareAndSet(listener, null);
-    }
-
-    public static boolean interact(@NotNull ServerPlayer player, int entityId, @NotNull PacketEntityInteraction interaction) {
-        @Nullable Listener listener = LISTENER.get();
-        return listener != null && listener.interact(player, entityId, interaction);
-    }
+@FunctionalInterface
+public interface PacketEntityInteractionHook {
+    Event<PacketEntityInteractionHook> EVENT = EventFactory.createArrayBacked(PacketEntityInteractionHook.class,
+            (hooks) -> (player, entityId, interaction) -> {
+                for (PacketEntityInteractionHook hook : hooks)
+                    if (hook.interact(player, entityId, interaction))
+                        return true;
+                return false;
+            });
 
     public static @NotNull PacketEntityInteraction decode(@NotNull ServerboundInteractPacket packet) {
         //#switch PROPERTIES.versionMinecraft
@@ -62,8 +54,5 @@ public final class PacketEntityInteractionHook {
                 : PacketEntityInteraction.Hand.MAIN_HAND;
     }
 
-    @FunctionalInterface
-    public interface Listener {
-        boolean interact(@NotNull ServerPlayer player, int entityId, @NotNull PacketEntityInteraction interaction);
-    }
+    boolean interact(@NotNull ServerPlayer player, int entityId, @NotNull PacketEntityInteraction interaction);
 }

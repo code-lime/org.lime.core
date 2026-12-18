@@ -1,10 +1,10 @@
 package org.lime.core.common.services.buffers;
 
+import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.lime.core.common.reflection.ReflectionField;
 
-import java.util.LinkedHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -16,7 +16,7 @@ public abstract class BasePacketEntityDataEditor<Data, Entry> {
     private static final ConcurrentHashMap<PropertyKey, Object> PROPERTY_CACHE = new ConcurrentHashMap<>();
 
     final Data data;
-    final LinkedHashMap<PropertyAccess<?, Data, Entry>, Entry> overrides = new LinkedHashMap<>();
+    final Object2ObjectLinkedOpenHashMap<PropertyAccess<?, Data, Entry>, Entry> overrides = new Object2ObjectLinkedOpenHashMap<>();
 
     protected BasePacketEntityDataEditor(@NotNull Data data) {
         this.data = data;

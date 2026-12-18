@@ -77,7 +77,8 @@ public class PacketIndexedEntityBuffer<Index, T extends Entity>
 
     @Override
     public void beginBuffer() {
-        packetState.begin(super::beginBuffer);
+        packetState.checkLifecycle();
+        super.beginBuffer();
     }
 
     @Override

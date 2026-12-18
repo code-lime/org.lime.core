@@ -57,7 +57,9 @@ import org.lime.core.paper.services.BungeeApi;
 import org.lime.core.paper.services.ConnectionStorageService;
 import org.lime.core.paper.services.SkinsCache;
 import org.lime.core.paper.services.buffers.EntityBufferStorage;
+import org.lime.core.paper.services.buffers.PacketBundle;
 import org.lime.core.paper.services.buffers.PacketEntityBufferStorage;
+import org.lime.core.paper.services.buffers.PassengerBufferStorage;
 import org.lime.core.paper.services.debug.DebugService;
 import org.lime.core.paper.tasks.BukkitScheduleTaskService;
 import org.lime.core.paper.utils.RegistryUtils;
@@ -187,7 +189,9 @@ public class BasePaperInstanceModule<Instance extends BasePaperInstance<Instance
 
         if (!instance.isCore()) {
             bindFromCore(EntityBufferStorage.class);
+            bindFromCore(PacketBundle.class);
             bindFromCore(PacketEntityBufferStorage.class);
+            bindFromCore(PassengerBufferStorage.class);
             bindFromCore(SkinsCache.class);
             bindFromCore(ConnectionStorageService.class);
             bindFromCore(DebugService.class);

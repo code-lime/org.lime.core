@@ -24,7 +24,7 @@ public abstract class PacketEntityInteractionMixin {
     //#default
     //OF//    @Inject(method = "handleAttack", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerPlayer;resetLastActionTime()V", shift = At.Shift.AFTER), cancellable = true)
     //OF//    private void attackPacketEntity(@NotNull ServerboundAttackPacket packet, @NotNull CallbackInfo callback) {
-    //OF//        if (PacketEntityInteractionHook.interact(player, packet.entityId(), PacketEntityInteraction.attack(player.isShiftKeyDown())))
+    //OF//        if (PacketEntityInteractionHook.EVENT.invoker().interact(player, packet.entityId(), PacketEntityInteraction.attack(player.isShiftKeyDown())))
     //OF//            callback.cancel();
     //OF//    }
     //#endswitch
@@ -38,7 +38,7 @@ public abstract class PacketEntityInteractionMixin {
         //#default
         //OF//        int entityId = packet.entityId();
         //#endswitch
-        if (PacketEntityInteractionHook.interact(player, entityId, PacketEntityInteractionHook.decode(packet)))
+        if (PacketEntityInteractionHook.EVENT.invoker().interact(player, entityId, PacketEntityInteractionHook.decode(packet)))
             callback.cancel();
     }
 }

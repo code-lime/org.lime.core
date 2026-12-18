@@ -5,14 +5,14 @@ import com.google.inject.Inject;
 import com.google.inject.TypeLiteral;
 import com.mojang.datafixers.util.Pair;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.kyori.adventure.key.Key;
-import net.minecraft.network.protocol.BundlerInfo;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
-import net.minecraft.network.protocol.game.ClientboundBundlePacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
+import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.level.ServerEntity;
 import net.minecraft.server.level.ServerLevel;
@@ -57,12 +57,11 @@ import org.lime.core.common.services.buffers.PacketEntityStorage;
 import org.lime.core.common.services.buffers.PacketEntityTracker;
 import org.lime.core.common.services.buffers.PacketEntityTrackingCache;
 import org.lime.core.common.services.buffers.PacketEntityVisibility;
-import org.lime.core.common.utils.Disposable;
 import org.lime.core.common.utils.execute.*;
 import org.spigotmc.TrackingRange;
 
 import java.lang.reflect.Proxy;
-import java.util.ArrayList;
+import java.util.Collection;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -146,21 +145,41 @@ public class PacketEntityBufferStorage
             Entity,
             PendingEntityContext,
             PacketEntityTrackingCache<ServerLevel, ChunkPos, ServerPlayer>,
-            PacketEntityHandle> entities = new PacketEntityStorage<>(
-                    bufferBackend::checkAccess,
-                    Entity::getEntityId,
-                    this::createTracker,
-                    entity -> ((CraftEntity)entity).getHandle().discard(),
-                    PacketEntityBufferStorage::createTrackingCache);
+            PacketEntityHandle> entities = new PacketEntityStorage<>() {
+        @Override
+        protected void checkAccess() {
+            bufferBackend.checkAccess();
+        }
+
+        @Override
+        protected int entityId(@NotNull Entity entity) {
+            return entity.getEntityId();
+        }
+
+        @Override
+        protected @NotNull PacketEntityHandle createTracker(@NotNull Entity entity, @NotNull PendingEntityContext context) {
+            net.minecraft.world.entity.Entity nmsEntity = ((CraftEntity)entity).getHandle();
+            var nmsType = nmsEntity.getType();
+            int trackingRange = getTrackingRange(entity).orElseGet(() -> TrackingRange.getEntityTrackingRange(nmsEntity, nmsType.clientTrackingRange() * 16));
+            return new PacketEntityHandle(entity, nmsEntity, trackingRange, context);
+        }
+
+        @Override
+        protected void discardEntity(@NotNull Entity entity) {
+            ((CraftEntity)entity).getHandle().discard();
+        }
+
+        @Override
+        protected @NotNull PacketEntityTrackingCache<ServerLevel, ChunkPos, ServerPlayer> createCache() {
+            return new PacketEntityTrackingCache<>();
+        }
+    };
     private final Map<Class<? extends Entity>, Optional<EntityType>> apiEntityTypes =
             new Object2ObjectOpenHashMap<>();
 
     @Inject World defaultWorld;
-
-    @Override
-    public @NotNull Disposable register() {
-        return Disposable.empty();
-    }
+    @Inject PacketBundle bundle;
+    @Inject PassengerBufferStorage passengers;
 
     @Override
     public void unregister() {
@@ -169,8 +188,13 @@ public class PacketEntityBufferStorage
         }
     }
 
-    private static @NotNull PacketEntityTrackingCache<ServerLevel, ChunkPos, ServerPlayer> createTrackingCache() {
-        return new PacketEntityTrackingCache<>(Object2ObjectOpenHashMap::new);
+    public boolean isPacketEntity(Entity entity) {
+        return entities.tracker(entity) != null;
+    }
+
+    public @Nullable Collection<ServerPlayer> packetViewers(Entity entity) {
+        var handle = entities.tracker(entity);
+        return handle == null ? null : handle.tracker.viewers();
     }
 
     private @NotNull EntityType getApiEntityType(@NotNull Class<? extends Entity> entityClass) {
@@ -366,7 +390,7 @@ public class PacketEntityBufferStorage
 
         @Override
         public @NotNull PacketEntityBatch<ServerPlayer, Packet<? super ClientGamePacketListener>> createBatch() {
-            return new PacketEntityBatch<>(BundlerInfo.BUNDLE_SIZE_LIMIT, (player, packets) -> player.connection.send(new ClientboundBundlePacket(packets)), packet -> packet instanceof ClientboundBundlePacket bundle ? bundle.subPackets() : null);
+            return bundle;
         }
 
         @Override
@@ -378,13 +402,7 @@ public class PacketEntityBufferStorage
         public void synchronize(@NotNull Iterable<? extends Entity> bufferEntities) {
             entities.synchronize(bufferEntities);
         }
-    }
 
-    private @NotNull PacketEntityHandle createTracker(@NotNull Entity entity, @NotNull PendingEntityContext context) {
-        net.minecraft.world.entity.Entity nmsEntity = ((CraftEntity)entity).getHandle();
-        var nmsType = nmsEntity.getType();
-        int trackingRange = getTrackingRange(entity).orElseGet(() -> TrackingRange.getEntityTrackingRange(nmsEntity, nmsType.clientTrackingRange() * 16));
-        return new PacketEntityHandle(entity, nmsEntity, trackingRange, context);
     }
 
     private final class PacketEntityHandle
@@ -466,11 +484,11 @@ public class PacketEntityBufferStorage
             return serverEntitySynchronizerClass
                     .<Object>map(synchronizerClass -> Proxy.newProxyInstance(synchronizerClass.getClassLoader(), new Class<?>[]{synchronizerClass}, (proxy, method, arguments) -> switch (method.getName()) {
                         case "sendToTrackingPlayers", "sendToTrackingPlayersAndSelf" -> {
-                            tracker.broadcast((Packet)arguments[0]);
+                            broadcast((Packet)arguments[0], player -> true);
                             yield null;
                         }
                         case "sendToTrackingPlayersFiltered" -> {
-                            tracker.broadcast((Packet)arguments[0], (Predicate)arguments[1]);
+                            broadcast((Packet)arguments[0], (Predicate)arguments[1]);
                             yield null;
                         }
                         case "equals" -> proxy == arguments[0];
@@ -478,7 +496,17 @@ public class PacketEntityBufferStorage
                         case "toString" -> "Paper packet entity synchronizer";
                         default -> throw new UnsupportedOperationException(method.toString());
                     }))
-                    .orElseGet(() -> (Consumer<Packet<?>>)packet -> tracker.broadcast((Packet)packet));
+                    .orElseGet(() -> (Consumer<Packet<?>>)packet -> broadcast((Packet)packet, player -> true));
+        }
+
+        private void broadcast(Packet<? super ClientGamePacketListener> packet, Predicate<ServerPlayer> filter) {
+            if (!(packet instanceof ClientboundSetPassengersPacket mount) || !managedMount(mount))
+                tracker.broadcast(packet, filter);
+        }
+
+        private boolean managedMount(ClientboundSetPassengersPacket packet) {
+            var vehicle = packet.getVehicle() == nmsEntity.getId() ? nmsEntity : nmsEntity.getVehicle();
+            return vehicle != null && vehicle.getId() == packet.getVehicle() && passengers.managesMount(vehicle.getBukkitEntity());
         }
 
         private @NotNull Location location() {
@@ -558,9 +586,10 @@ public class PacketEntityBufferStorage
 
         @Override
         public void addPairing(@NotNull ServerPlayer player) {
-            ArrayList<Packet<? super ClientGamePacketListener>> packets = new ArrayList<>();
+            List<Packet<? super ClientGamePacketListener>> packets = new ObjectArrayList<>();
             serverEntity.sendPairingData(player, packets::add);
             packets = batch.flatten(packets);
+            packets.removeIf(packet -> packet instanceof ClientboundSetPassengersPacket mount && managedMount(mount));
             metadataState.pairing(player, packets);
             batch.sendLeaves(player, packets);
         }
@@ -569,6 +598,7 @@ public class PacketEntityBufferStorage
         public void removePairing(@NotNull ServerPlayer player) {
             batch.send(player, new ClientboundRemoveEntitiesPacket(nmsEntity.getId()));
             metadataState.forget(player);
+            passengers.unpaired(apiEntity, player);
         }
 
         @Override
@@ -580,7 +610,7 @@ public class PacketEntityBufferStorage
         public void collectStatePackets() {
             if (equipment != null) {
                 LivingEntity livingEntity = (LivingEntity)nmsEntity;
-                ArrayList<Pair<EquipmentSlot, ItemStack>> changes = null;
+                List<Pair<EquipmentSlot, ItemStack>> changes = null;
                 for (EquipmentSlot slot : EquipmentSlot.VALUES) {
                     ItemStack current = livingEntity.getItemBySlot(slot);
                     if (ItemStack.matches(equipment.get(slot), current))
@@ -588,7 +618,7 @@ public class PacketEntityBufferStorage
                     ItemStack snapshot = current.copy();
                     equipment.put(slot, snapshot);
                     if (changes == null)
-                        changes = new ArrayList<>();
+                        changes = new ObjectArrayList<>();
                     changes.add(Pair.of(slot, snapshot));
                 }
                 if (changes != null)
