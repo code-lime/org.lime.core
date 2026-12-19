@@ -234,6 +234,7 @@ public abstract class EntityPassengers<E, V, P> {
     }
 
     private void synchronize() {
+        checkAccess();
         // A declared edge can go stale between the final pass and packet delivery.
         // Rebuild only in that case, using the same filtering as validation.
         for (var entry : current.parents.entrySet()) {

@@ -11,7 +11,7 @@ import org.lime.core.common.utils.execute.Action0;
 import java.util.List;
 import java.util.function.Consumer;
 
-/** Shared, nestable outbound packet buffer for the core. */
+/** Shared, nestable outbound packet buffer with an independent session per calling thread and no cross-thread ordering guarantee. */
 public abstract class PacketEntityBatch<Viewer, Packet> {
     private record Confirmation(int index, Action0 action) {}
 
@@ -34,59 +34,70 @@ public abstract class PacketEntityBatch<Viewer, Packet> {
         }
     }
 
-    private final Reference2ObjectLinkedOpenHashMap<Viewer, Queue<Packet>> packets = new Reference2ObjectLinkedOpenHashMap<>();
-    private final Reference2ObjectLinkedOpenHashMap<Object, Action0> beforeFlushActions = new Reference2ObjectLinkedOpenHashMap<>();
-    private int depth;
-    private boolean flushing;
+    private static final class Session<Viewer, Packet> {
+        private final Reference2ObjectLinkedOpenHashMap<Viewer, Queue<Packet>> packets = new Reference2ObjectLinkedOpenHashMap<>();
+        private final Reference2ObjectLinkedOpenHashMap<Object, Action0> beforeFlushActions = new Reference2ObjectLinkedOpenHashMap<>();
+        private int depth;
+        private boolean flushing;
+    }
+
+    private final ThreadLocal<Session<Viewer, Packet>> sessions = new ThreadLocal<>();
 
     protected abstract int packetLimit();
     protected abstract void sendBundle(@NotNull Viewer viewer, @NotNull List<Packet> packets);
     protected abstract @Nullable Iterable<? extends Packet> subPackets(@NotNull Packet packet);
     protected abstract void sendDirect(@NotNull Viewer viewer, @NotNull Packet packet);
-    protected abstract void checkAccess();
 
+    /** Opens or nests the buffer on the calling thread. */
     public void beginBuffer() {
-        checkAccess();
-        depth++;
+        Session<Viewer, Packet> session = sessions.get();
+        if (session == null) {
+            session = new Session<>();
+            sessions.set(session);
+        }
+        session.depth++;
     }
 
+    /** Closes one buffer level on the calling thread. */
     public void endBuffer() {
-        checkAccess();
-        if (depth == 0 || (flushing && depth == 1))
+        Session<Viewer, Packet> session = sessions.get();
+        if (session == null || (session.flushing && session.depth == 1))
             throw new IllegalStateException("Packet buffer is not buffering");
-        if (depth > 1) {
-            depth--;
+        if (session.depth > 1) {
+            session.depth--;
             return;
         }
-        flushing = true;
+        session.flushing = true;
         try {
-            for (Action0 action : beforeFlushActions.values())
+            for (Action0 action : session.beforeFlushActions.values())
                 action.invoke();
-            finish();
+            finish(session);
         } finally {
-            packets.clear();
-            beforeFlushActions.clear();
-            depth = 0;
-            flushing = false;
+            sessions.remove();
         }
     }
 
     /** Runs once per owner, after collection and before the outermost buffer sends its packets. */
     public void beforeFlush(@NotNull Object owner, @NotNull Action0 action) {
-        checkAccess();
-        if (depth == 0 || flushing)
+        Session<Viewer, Packet> session = sessions.get();
+        if (session == null || session.flushing)
             throw new IllegalStateException("Packet buffer is not collecting before-flush actions");
-        beforeFlushActions.put(owner, action);
+        session.beforeFlushActions.put(owner, action);
     }
 
+    /** Opens a scope that must be closed exactly once, in LIFO order, on the thread that opened it. */
     public @NotNull Disposable use() {
         beginBuffer();
-        return this::endBuffer;
+        Thread owner = Thread.currentThread();
+        return () -> {
+            if (Thread.currentThread() != owner)
+                throw new IllegalStateException("Packet buffer scope must be closed on its opening thread");
+            endBuffer();
+        };
     }
 
     public boolean isActive() {
-        checkAccess();
-        return depth > 0;
+        return sessions.get() != null;
     }
 
     public void send(@NotNull Viewer viewer, @NotNull Packet packet) {
@@ -94,18 +105,25 @@ public abstract class PacketEntityBatch<Viewer, Packet> {
     }
 
     public void send(@NotNull Viewer viewer, @NotNull Packet packet, @Nullable Action0 afterSuccess) {
-        checkAccess();
-        if (depth == 0) {
-            sendLeaf(viewer, packet, afterSuccess);
+        Session<Viewer, Packet> session = sessions.get();
+        if (session == null) {
+            sendDirect(viewer, packet);
+            if (afterSuccess != null)
+                afterSuccess.invoke();
         } else {
-            forEachLeaf(packet, leaf -> sendLeaf(viewer, leaf, afterSuccess));
+            forEachLeaf(packet, leaf -> session.packets.computeIfAbsent(viewer, ignored -> new Queue<>()).add(leaf, afterSuccess));
         }
     }
 
     public void sendLeaves(@NotNull Viewer viewer, @NotNull Iterable<? extends Packet> values) {
-        checkAccess();
-        for (Packet packet : values)
-            sendLeaf(viewer, packet, null);
+        Session<Viewer, Packet> session = sessions.get();
+        if (session == null) {
+            for (Packet packet : values)
+                sendDirect(viewer, packet);
+        } else {
+            for (Packet packet : values)
+                session.packets.computeIfAbsent(viewer, ignored -> new Queue<>()).add(packet, null);
+        }
     }
 
     public @NotNull List<Packet> flatten(@NotNull Iterable<? extends Packet> values) {
@@ -125,20 +143,10 @@ public abstract class PacketEntityBatch<Viewer, Packet> {
             forEachLeaf(value, action);
     }
 
-    private void sendLeaf(@NotNull Viewer viewer, @NotNull Packet packet, @Nullable Action0 afterSuccess) {
-        if (depth > 0) {
-            packets.computeIfAbsent(viewer, ignored -> new Queue<>()).add(packet, afterSuccess);
-        } else {
-            sendDirect(viewer, packet);
-            if (afterSuccess != null)
-                afterSuccess.invoke();
-        }
-    }
-
-    private void finish() {
-        while (!packets.isEmpty()) {
-            Viewer viewer = packets.firstKey();
-            Queue<Packet> values = packets.removeFirst();
+    private void finish(Session<Viewer, Packet> session) {
+        while (!session.packets.isEmpty()) {
+            Viewer viewer = session.packets.firstKey();
+            Queue<Packet> values = session.packets.removeFirst();
             try {
                 sendBundles(viewer, values);
             } finally {

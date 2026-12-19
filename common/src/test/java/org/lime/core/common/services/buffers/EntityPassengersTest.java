@@ -233,7 +233,6 @@ class EntityPassengersTest {
             }
             @Override protected Iterable<? extends Packet> subPackets(Packet packet) { return null; }
             @Override protected void sendDirect(Viewer viewer, Packet packet) { sent.add(packet); }
-            @Override protected void checkAccess() {}
         };
 
         private List<String> drain() {

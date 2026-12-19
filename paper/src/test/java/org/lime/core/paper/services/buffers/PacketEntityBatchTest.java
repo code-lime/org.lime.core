@@ -10,10 +10,106 @@ import org.lime.core.common.services.buffers.PacketEntityBatch;
 
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.*;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class PacketEntityBatchTest {
+    @Test
+    void wrongThreadCloseDoesNotCloseEitherSession() throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        var events = new CopyOnWriteArrayList<String>();
+        var viewer = new Object();
+        var batch = new StringBatch<Object>() {
+            @Override protected void sendBundle(Object v, List<String> packets) { events.add(String.join(",", packets)); }
+        };
+        try {
+            try (var mainScope = batch.use()) {
+                batch.send(viewer, "main");
+                executor.submit(() -> {
+                    try (var workerScope = batch.use()) {
+                        batch.send(viewer, "worker");
+                        assertThrows(IllegalStateException.class, mainScope::close);
+                        assertTrue(batch.isActive());
+                        assertTrue(events.isEmpty());
+                    }
+                }).get(5, TimeUnit.SECONDS);
+                assertTrue(batch.isActive());
+                assertEquals(List.of("worker"), events);
+            }
+            assertEquals(List.of("worker", "main"), events);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void preFlushFailureCleansWorkerSessionForReuse() throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        var events = new CopyOnWriteArrayList<String>();
+        var viewer = new Object();
+        var failure = new IllegalStateException("pre-flush failed");
+        var batch = new StringBatch<Object>() {
+            @Override protected void sendBundle(Object v, List<String> packets) { events.add(String.join(",", packets)); }
+        };
+        try {
+            executor.submit(() -> {
+                assertSame(failure, assertThrows(IllegalStateException.class, () -> {
+                    try (var scope = batch.use()) {
+                        batch.send(viewer, "discarded", () -> events.add("confirmed"));
+                        batch.beforeFlush(new Object(), () -> { throw failure; });
+                    }
+                }));
+                assertFalse(batch.isActive());
+                assertTrue(events.isEmpty());
+                try (var scope = batch.use()) {
+                    batch.send(viewer, "reused");
+                }
+                assertFalse(batch.isActive());
+                assertEquals(List.of("reused"), events);
+            }).get(5, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void scopesAndCallbacksAreIsolatedAcrossThreads() throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        var opened = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var events = new CopyOnWriteArrayList<String>();
+        var viewer = new Object();
+        var owner = new Object();
+        var batch = new StringBatch<Object>() {
+            @Override protected void sendBundle(Object v, List<String> packets) { events.add("bundle:" + String.join(",", packets)); }
+            @Override protected void sendDirect(Object v, String packet) { events.add("direct:" + packet); }
+        };
+        try {
+            Future<?> worker = executor.submit(() -> {
+                try (var outer = batch.use(); var inner = batch.use()) {
+                    batch.beforeFlush(owner, () -> events.add("worker callback"));
+                    batch.send(viewer, "worker");
+                    opened.countDown();
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) { throw new RuntimeException(e); }
+            });
+            assertTrue(opened.await(5, TimeUnit.SECONDS));
+            batch.send(viewer, "direct");
+            try (var outer = batch.use(); var inner = batch.use()) {
+                batch.beforeFlush(owner, () -> events.add("main callback"));
+                batch.send(viewer, "main");
+            }
+            assertEquals(List.of("direct:direct", "main callback", "bundle:main"), events);
+            release.countDown();
+            worker.get(5, TimeUnit.SECONDS);
+            assertEquals(List.of("direct:direct", "main callback", "bundle:main", "worker callback", "bundle:worker"), events);
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
     @Test
     void flattensNestedBundlesAndPreservesOrderAtTheProtocolLimit() {
         for (int count : new int[]{0, 1, 4096, 4097, 8193}) {
@@ -162,13 +258,11 @@ class PacketEntityBatchTest {
             return packet instanceof ClientboundBundlePacket bundle ? bundle.subPackets() : null;
         }
         @Override protected void sendDirect(Object viewer, Packet<? super ClientGamePacketListener> packet) { fail("Unexpected direct packet"); }
-        @Override protected void checkAccess() {}
     }
 
     private abstract static class StringBatch<Viewer> extends PacketEntityBatch<Viewer, String> {
         @Override protected int packetLimit() { return 2; }
         @Override protected Iterable<? extends String> subPackets(String packet) { return null; }
         @Override protected void sendDirect(Viewer viewer, String packet) { fail("Unexpected direct packet"); }
-        @Override protected void checkAccess() {}
     }
 }

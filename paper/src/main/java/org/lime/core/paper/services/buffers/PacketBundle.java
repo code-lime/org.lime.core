@@ -5,7 +5,6 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundBundlePacket;
 import net.minecraft.server.level.ServerPlayer;
-import org.bukkit.Bukkit;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
 import org.jetbrains.annotations.Nullable;
@@ -35,12 +34,6 @@ public class PacketBundle extends PacketEntityBatch<ServerPlayer, Packet<? super
     @Override
     protected void sendDirect(ServerPlayer player, Packet<? super ClientGamePacketListener> packet) {
         player.connection.send(packet);
-    }
-
-    @Override
-    protected void checkAccess() {
-        if (!Bukkit.isPrimaryThread())
-            throw new IllegalStateException("Packet bundle must be used on the server thread");
     }
 
     public void send(Player player, Packet<? super ClientGamePacketListener> packet) {
