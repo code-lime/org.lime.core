@@ -17,6 +17,7 @@ import net.kyori.adventure.text.serializer.json.JSONComponentSerializer;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import net.minecraft.unsafe.GlobalConfigure;
+import org.apache.commons.io.FilenameUtils;
 import org.apache.commons.lang3.reflect.TypeUtils;
 import org.lime.core.common.api.minimessage.TagContextReader;
 import org.lime.core.common.api.scope.BaseKeyedScope;
@@ -82,10 +83,7 @@ public abstract class BaseInstanceModule<Instance extends BaseInstance<Instance>
 
     protected abstract NativeCommandConsumer.Factory<?,?> nativeCommandFactory();
 
-    private static void addPart(
-            JsonObject root,
-            String[] part,
-            JsonElement value) {
+    private static void addPart(JsonObject root, String[] part, JsonElement value) {
         int length = part.length;
         if (length == 0)
             throw new IllegalArgumentException("Part array is empty");
@@ -100,12 +98,39 @@ public abstract class BaseInstanceModule<Instance extends BaseInstance<Instance>
         }
         current.add(part[length - 1], value);
     }
-    private static JsonObject createPart(
-            String[] part,
-            JsonElement value) {
-        JsonObject root = new JsonObject();
-        addPart(root, part, value);
-        return root;
+
+    private static String environmentSegment(String value) {
+        return value.toUpperCase(Locale.ROOT).replace('.', '_').replace('-', '_');
+    }
+
+    private static JsonElement environmentValue(String key, JsonElement value) {
+        String raw = System.getenv(key);
+        if (raw == null)
+            return value;
+        if (value instanceof JsonPrimitive primitive && primitive.isString())
+            return new JsonPrimitive(raw);
+
+        String text = raw.strip();
+        if (value.isJsonNull() && !(text.startsWith("{") && text.endsWith("}"))
+                && !(text.startsWith("[") && text.endsWith("]"))
+                && !(text.startsWith("\"") && text.endsWith("\"")))
+            return new JsonPrimitive(raw);
+
+        JsonElement parsed = JsonParser.parseString(text);
+        if (value instanceof JsonPrimitive primitive) {
+            if (primitive.isBoolean() && !(parsed instanceof JsonPrimitive p && p.isBoolean()))
+                throw new IllegalArgumentException("Expected true or false for " + key);
+            if (primitive.isNumber() && !(parsed instanceof JsonPrimitive p && p.isNumber()))
+                throw new IllegalArgumentException("Expected a number for " + key);
+        }
+        return parsed;
+    }
+
+    private static JsonElement applyEnvironment(String key, JsonElement value, Set<String> parents) {
+        value = environmentValue(key, value);
+        if (value instanceof JsonObject object && parents.contains(key))
+            object.asMap().replaceAll((name, field) -> applyEnvironment(key + "__" + environmentSegment(name), field, parents));
+        return value;
     }
 
     @SuppressWarnings("unchecked")
@@ -141,42 +166,42 @@ public abstract class BaseInstanceModule<Instance extends BaseInstance<Instance>
                 });
         JsonElement defaultJson = gson.toJsonTree(defaultValue, configClass);
         try {
-            JsonElement valueJson;
-            int partLength = part.length;
-            if (Files.exists(file)) {
-                JsonElement rootJson = JsonParser.parseString(Files.readString(file));
-                valueJson = rootJson;
-                for (String name : part) {
-                    JsonObject nextJsonObject = valueJson.getAsJsonObject();
-                    if (nextJsonObject.has(name)) {
-                        valueJson = nextJsonObject.get(name);
-                    } else {
-                        valueJson = null;
-                        break;
-                    }
-                }
-                Optional<JsonElement> merged = valueJson == null ? Optional.of(defaultJson) : JsonUtils.merge(valueJson, defaultJson);
-
-                if (merged.isPresent()) {
-                    valueJson = merged.get();
-                    if (partLength == 0) {
-                        rootJson = valueJson;
-                    } else {
-                        addPart(rootJson.getAsJsonObject(), part, valueJson);
-                    }
-                    Files.writeString(file, Json.format(rootJson));
-                }
-                return gson.fromJson(valueJson, configClass);
+            boolean exists = Files.exists(file);
+            JsonElement rootJson = exists ? JsonParser.parseString(Files.readString(file)) : new JsonObject();
+            JsonElement section = exists ? rootJson : null;
+            for (String name : part) {
+                if (section == null)
+                    break;
+                section = section.getAsJsonObject().get(name);
+            }
+            var merged = section == null ? Optional.of(defaultJson) : JsonUtils.merge(section, defaultJson);
+            if (merged.isPresent()) {
+                if (part.length == 0)
+                    rootJson = merged.get();
+                else
+                    addPart(rootJson.getAsJsonObject(), part, merged.get());
+                if (!exists)
+                    Files.createDirectories(file.getParent());
+                Files.writeString(file, Json.format(rootJson));
             }
 
-            Path parent = file.getParent();
-            if (!Files.exists(parent))
-                Files.createDirectories(parent);
-            valueJson = defaultJson;
-            Files.writeString(file, Json.format(partLength == 0
-                    ? valueJson
-                    : createPart(part, valueJson)));
-            return gson.fromJson(valueJson, configClass);
+            String path = instance.dataFolder().toPath().relativize(file).toString().replace(File.separator, "__");
+            String key = environmentSegment(instance.id() + "__" + FilenameUtils.removeExtension(path));
+            JsonElement value = rootJson;
+            for (String name : part) {
+                value = environmentValue(key, value == null ? new JsonObject() : value).getAsJsonObject().get(name);
+                key += "__" + environmentSegment(name);
+            }
+
+            String prefix = key + "__";
+            Set<String> parents = new HashSet<>();
+            for (String name : System.getenv().keySet()) {
+                if (!name.startsWith(prefix))
+                    continue;
+                for (int i = key.length(); i >= 0; i = name.indexOf("__", i + 1))
+                    parents.add(name.substring(0, i));
+            }
+            return gson.fromJson(applyEnvironment(key, value == null ? defaultJson : value, parents), configClass);
         } catch (IOException e) {
             throw new RuntimeException("Error load config " + file + " of " + configClass, e);
         }

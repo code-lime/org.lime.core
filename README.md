@@ -12,6 +12,39 @@ dependencies {
 }
 ```
 
+## Configuration overrides
+
+On Paper, Fabric and Velocity, every `@RequireConfig` binding reads environment
+variables after applying file defaults. Join the full `instance.id()`, the path
+relative to the module's data folder (without `.json`), the `part` segments and
+the JSON field names with `__`. Uppercase each segment and replace dots and
+hyphens with underscores. The reload alias `key` is not part of the name.
+
+For example, given the module `org.lime.rime.utility` and
+`@RequireConfig(path = {"pillars", "game"}, part = {"states", "setup"})`,
+the following overrides `states.setup.min_center_radius` in `pillars/game.json`:
+
+```sh
+export ORG_LIME_RIME_UTILITY__PILLARS__GAME__STATES__SETUP__MIN_CENTER_RADIUS=25
+```
+
+Use plain text for strings, numbers and booleans (`true` or `false`), or JSON
+for an entire object or array. For a field whose current value is `null`, quote
+text that looks like an object or array as a JSON string, e.g. `'"{name}"'`.
+Overrides target existing JSON fields, including defaults. To add new map keys,
+replace the map with a JSON object. A more specific key overrides a field in
+that object. Arrays are replaced as a whole; indices are not supported.
+
+When reading a `part`, only overrides for its ancestors and its own subtree
+apply. If a parent override omits the requested section, the section starts
+from its defaults and still accepts its own overrides. The usual Gson adapters
+then deserialize the result.
+
+Reading or reloading a config does not write overrides to disk.
+`ConfigAccess.save(value)` writes the supplied value as-is, so saving the
+effective configuration can persist environment values, including secrets.
+The next file read reapplies the overrides.
+
 ## Gradle scripts
 
 Release and alpha versions of the shared Gradle scripts are published through

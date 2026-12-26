@@ -37,6 +37,7 @@ dependencies {
     implementation "org.ow2.asm:asm:9.8"
     compileOnly "com.mojang:brigadier:${versionBrigadierApi}"
     compileOnly 'org.slf4j:slf4j-api:2.0.1'
+    testImplementation 'org.slf4j:slf4j-api:2.0.1'
     compileOnly "com.google.guava:guava:31.1-jre"
     testRuntimeOnly "com.google.guava:guava:31.1-jre"
     compileOnly "it.unimi.dsi:fastutil:8.5.15"
@@ -59,6 +60,28 @@ dependencies {
 test {
     jvmArgs '--add-opens=java.base/java.lang.reflect=ALL-UNNAMED'
     useJUnitPlatform()
+
+    def prefix = 'ORG_LIME_ENV_TEST__'
+    def section = prefix + 'PILLARS__GAME__STATES__WATER_DAMAGE__'
+    environment section + 'MIN_CENTER_RADIUS', '25'
+    environment section + 'ENABLE', 'true'
+    environment section + 'MESSAGE', 'hello world: 1'
+    environment section + 'EMPTY', ''
+    environment section + 'NULLABLE_URL', 'https://example.test/a?b=1'
+    environment section + 'CODE', '00042'
+    environment section + 'ITEMS', '[1,2]'
+    environment section + 'ITEMS__0', '999'
+    environment section + 'OPTIONS', '{"a":5}'
+    environment section + 'NESTED', '{"port":77,"neighbor":"from object"}'
+    environment section + 'NESTED__PORT', '1234'
+    environment prefix + 'LABELS__MESSAGE', '[status] ready'
+    environment prefix + 'LABELS__TEMPLATE', '"{name}"'
+    environment prefix + 'SECTIONS__SETUP__PORT', '9001'
+    environment prefix + 'SECTIONS__BROKEN__ENABLE', 'flase'
+    environment prefix + 'BAD_NUMBER__PORT', 'not_a_number'
+    environment prefix + 'SHARED__STATES', '{"setup":{"port":9090}}'
+    environment prefix + 'SHARED__STATES__LOBBY__PORT', '9091'
+    environment prefix + 'LABELS__FOO___BAR', 'nested'
 }
 
 //<editor-fold desc="Settings: Maven">
